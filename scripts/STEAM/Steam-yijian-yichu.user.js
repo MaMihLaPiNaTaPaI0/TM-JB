@@ -1,9 +1,10 @@
 // ==UserScript==
 // @name         Steam 一键移除（取关鉴赏家 / 取关游戏 / 清空愿望单）
-// @version      6.6.6
-// @description  steam一键取关鉴赏家，取关游戏，清空愿望单。（美化 + 手动 SteamID）
+// @version      6.6.8
+// @description  steam一键取关鉴赏家，取关游戏，清空愿望单。（美化 + 手动 SteamID + 搜索 + 愿望单时间获取）
 // @match        *://store.steampowered.com/*
 // @match        *://steamcommunity.com/*
+
 
 // @updateURL    https://raw.githubusercontent.com/MaMihLaPiNaTaPaI0/TM-JB/main/scripts/STEAM/Steam-yijian-yichu.user.js
 // @downloadURL  https://raw.githubusercontent.com/MaMihLaPiNaTaPaI0/TM-JB/main/scripts/STEAM/Steam-yijian-yichu.user.js
@@ -25,6 +26,7 @@
 // @run-at       document-end
 // @connect      steamcommunity.com
 // @connect      steampowered.com
+// @connect      api.steampowered.com
 // @connect      akamaihd.net
 // @noframes
 
@@ -40,23 +42,21 @@
 // 本版本基于原作者 v0.7.8 重写与维护（v0.8.x 系列），
 // 由 MaMihLaPiNaTaPaI0 在原脚本基础上做了以下改动：
 //   1. 修复"已登录却提示请先登录"——unsafeWindow + GM_cookie 读 HttpOnly
-//      的 steamLoginSecure，三层兜底（GM_cookie / document.cookie / userdata）
-//   2. 修复"关注游戏列表总是空"——改用 dynamicstore/userdata 里的 rgFollowedApps
-//   3. 修复"愿望单只显示数字"——用 IStoreBrowseService/GetItems 批量补全中文名
-//      （100 个/批，最多 3 批并发，批间 400ms，避免 429）
-//   4. 新增手动输入 SteamID（支持 17 位 ID / 自定义名 / 完整链接），保存后持久化
-//   5. UI 全面美化（弹窗 + 顶部菜单按钮），同时保持 Steam 原生 supernav 布局
-//   6. 取关 / 移除改为并发池 4 路 + 失败重试 1 次
-//   7. 全站改为原生 DOM，不再依赖页面自带 jQuery 与第三方 sweetalert
-//
-// 遵循原作者 MIT 许可，保留原作者署名与本段说明
+//   2. 修复"关注游戏列表总是空"——改用 dynamicstore 的 rgFollowedApps
+//   3. 修复"愿望单只显示数字"——用 IStoreBrowseService/GetItems 批量补全
+//   4. 新增手动输入 SteamID，保存后持久化
+//   5. UI 全面美化（弹窗 + 顶部菜单按钮），保持原生 supernav 布局
+//   6. 取关 / 移除改为并发池 4 路 + 失败重试
+//   7. 全站原生 DOM，不依赖 jQuery
+//   8. 增加游戏名/AppID 实时搜索，全选/反选仅针对可见项
+//   9. 新增愿望单 API 获取方式，支持显示添加时间并按时间倒序排列
 // ============================================================
 
 (function () {
     'use strict';
 
     const pageWindow = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
-    const VERSION = '0.8.4';
+    const VERSION = '6.6.8';
 
     // ============================================================
     // 1. 基础工具
@@ -220,7 +220,6 @@
         return '';
     }
 
-    /** 通过 GM_cookie 读取 HttpOnly 的 steamLoginSecure（最可靠的来源） */
     function getSteam64FromGMCookie() {
         if (typeof GM_cookie === 'undefined' || !GM_cookie || typeof GM_cookie.list !== 'function') {
             return Promise.resolve('');
@@ -252,18 +251,14 @@
             resolveIdentityFast();
             if (identity.steam64) return identity.steam64;
 
-            // 方案 1：GM_cookie 读取 steamLoginSecure（HttpOnly 也能读）
             try {
                 const fromGm = await getSteam64FromGMCookie();
                 if (fromGm) {
                     identity.steam64 = fromGm;
                     return fromGm;
                 }
-            } catch (e) {
-                console.warn('[steam一键移除] GM_cookie 读取失败:', e);
-            }
+            } catch (e) { console.warn('[steam一键移除] GM_cookie 读取失败:', e); }
 
-            // 方案 2：document.cookie（非 HttpOnly 时仍可能有效）
             try {
                 const match = document.cookie.match(/(?:^|;\s*)steamLoginSecure=(\d{17})/);
                 if (match) {
@@ -272,7 +267,6 @@
                 }
             } catch (e) { /* ignore */ }
 
-            // 方案 3：userdata 接口（部分页面会带 steamid）
             try {
                 const res = await gmRequest({
                     url: `https://store.steampowered.com/dynamicstore/userdata/?t=${Date.now()}`,
@@ -285,9 +279,7 @@
                     identity.steam64 = sid;
                     return sid;
                 }
-            } catch (e) {
-                console.warn('[steam一键移除] userdata 获取 steamid 失败:', e);
-            }
+            } catch (e) { console.warn('[steam一键移除] userdata 获取 steamid 失败:', e); }
 
             return '';
         })();
@@ -325,6 +317,8 @@
         if (ui.settingEl) ui.settingEl.innerHTML = '';
         if (ui.infoEl) ui.infoEl.innerHTML = '';
         if (ui.proEl) ui.proEl.innerHTML = '';
+        const searchInput = $('#search_input');
+        if (searchInput) searchInput.value = '';
         $$('.next').forEach((el) => el.classList.add('disabled'));
         const sa = $('#selectAll'); if (sa) sa.checked = false;
         const rev = $('#reverse'); if (rev) rev.checked = false;
@@ -422,15 +416,53 @@
         resetListUI();
         const p = appendInfo('获取愿望单列表...');
         try {
-            const data = await fetchUserData();
-            const appids = ((data && data.rgWishlist) || []).map(String);
-            if (!appids.length) {
+            const mode = $('#wishlist_source_mode')?.value || 'api';
+            let list = [];
+
+            if (mode === 'api') {
+                p.innerHTML += ' [API 获取] ';
+                const steam64 = await ensureSteam64();
+                if (!steam64) throw new Error('未能获取 steam64ID');
+
+                const res = await gmRequest({
+                    url: `https://api.steampowered.com/IWishlistService/GetWishlist/v1/?steamid=${steam64}&t=${Date.now()}`,
+                    responseType: 'json',
+                    timeout: 15000,
+                }, 1);
+                const j = parseJson(res) || {};
+                const items = (j.response && j.response.items) || [];
+
+                if (items.length > 0) {
+                    // 按添加时间降序排序，最新的在最前面
+                    items.sort((a, b) => (b.date_added || 0) - (a.date_added || 0));
+                    list = items.map(it => ({
+                        id: String(it.appid),
+                        name: String(it.appid),
+                        date_added: it.date_added
+                    }));
+                } else {
+                    p.innerHTML += '<span class="rm-warn">API 返回空(可能私密)，降级获取...</span> ';
+                    const data = await fetchUserData();
+                    const appids = ((data && data.rgWishlist) || []).map(String);
+                    list = appids.map(id => ({ id, name: id }));
+                }
+            } else {
+                p.innerHTML += ' [商店获取] ';
+                const data = await fetchUserData();
+                const appids = ((data && data.rgWishlist) || []).map(String);
+                list = appids.map(id => ({ id, name: id }));
+            }
+
+            if (!list.length) {
                 p.innerHTML += ' <span class="rm-warn">空列表</span>';
                 return;
             }
-            renderCheckboxList(appids.map((id) => ({ id, name: id })), 'app');
+
+            renderCheckboxList(list, 'app');
             $('#rem_g')?.classList.remove('disabled');
-            p.innerHTML += ` <span class="rm-ok">成功</span> 共 ${appids.length} 个，加载游戏名中...`;
+            p.innerHTML += ` <span class="rm-ok">成功</span> 共 ${list.length} 个，加载游戏名中...`;
+
+            const appids = list.map(it => it.id);
             fillGameNames(appids).then(() => {
                 p.innerHTML += ' <span class="rm-ok">完成</span>';
             });
@@ -440,10 +472,6 @@
         }
     }
 
-    /**
-     * 使用 IStoreBrowseService/GetItems 批量补全游戏名
-     * 限流：100 个/批，最多 3 批同时进行，批与批之间间隔 400ms
-     */
     async function fillGameNames(appids) {
         const BATCH_SIZE = 100;
         const CONCURRENCY = 3;
@@ -497,6 +525,12 @@
         await Promise.all(
             Array.from({ length: Math.min(CONCURRENCY, batches.length) }, runBatch)
         );
+
+        const searchInput = $('#search_input');
+        if (searchInput && searchInput.value) {
+            filterList(searchInput.value);
+        }
+
         return true;
     }
 
@@ -515,6 +549,7 @@
                 if (sa) sa.checked = false;
             });
             label.appendChild(cb);
+
             if (showLink === 'curator') {
                 const a = document.createElement('a');
                 a.href = `https://store.steampowered.com/curator/${item.id}`;
@@ -526,7 +561,24 @@
                 a.href = `https://steamcommunity.com/app/${item.id}`;
                 a.target = '_blank'; a.rel = 'noopener';
                 a.textContent = item.name;
+                // 如果文字太长，允许文字被截断，给日期腾出空间
+                a.style.flex = '1';
+                a.style.overflow = 'hidden';
+                a.style.textOverflow = 'ellipsis';
+                a.style.whiteSpace = 'nowrap';
                 label.appendChild(a);
+
+                // 如果有添加时间，追加在右边
+                if (item.date_added) {
+                    const dateSpan = document.createElement('span');
+                    dateSpan.style.cssText = 'font-size: 11px; color: #8f98a0; margin-left: auto; flex-shrink: 0; padding-left: 8px;';
+                    const date = new Date(item.date_added * 1000);
+                    const y = date.getFullYear();
+                    const m = String(date.getMonth() + 1).padStart(2, '0');
+                    const d = String(date.getDate()).padStart(2, '0');
+                    dateSpan.textContent = `${y}-${m}-${d}`;
+                    label.appendChild(dateSpan);
+                }
             } else {
                 label.appendChild(document.createTextNode(item.name));
             }
@@ -535,6 +587,21 @@
         });
         ui.settingEl.innerHTML = '';
         ui.settingEl.appendChild(frag);
+    }
+
+    function filterList(keyword) {
+        const kw = keyword.toLowerCase().trim();
+        $$('#setting .checkbox').forEach(p => {
+            const cb = p.querySelector('input[type="checkbox"]');
+            if (!cb) return;
+            const name = (cb.name || '').toLowerCase();
+            const id = (cb.value || '').toLowerCase();
+            if (!kw || name.includes(kw) || id.includes(kw)) {
+                p.style.display = '';
+            } else {
+                p.style.display = 'none';
+            }
+        });
     }
 
     // ============================================================
@@ -759,16 +826,29 @@
                     <input id="manual_steam_id" type="text" placeholder="17位ID / 自定义名 / 完整链接（可选）">
                     <a id="manual_id_save"  class="mini_btn">保存</a>
                     <a id="manual_id_clear" class="mini_btn">清除</a>
+
+                    <span style="margin-left: 10px; border-left: 1px solid #2a475e; padding-left: 10px; display: flex; align-items: center; gap: 6px;">
+                        <span class="rm-label">数据源</span>
+                        <select id="wishlist_source_mode" class="mini_select">
+                            <option value="api">API 获取 (含时间)</option>
+                            <option value="store">商店获取 (纯ID)</option>
+                        </select>
+                    </span>
                     <span id="manual_id_status"></span>
                 </div>
                 <h2 id="pro"></h2>
                 <div id="output">
-                    <div id="setting"></div>
+                    <div id="list_wrapper">
+                        <div id="search_bar">
+                            <input id="search_input" type="text" placeholder="🔍 搜索游戏名 / AppID...">
+                        </div>
+                        <div id="setting"></div>
+                    </div>
                     <div id="info"></div>
                 </div>
                 <div class="rm-footer">
-                    <label><input id="selectAll" type="checkbox"> 全选</label>
-                    <label><input id="reverse" type="checkbox"> 反选</label>
+                    <label><input id="selectAll" type="checkbox"> 全选 <span style="font-size:11px;color:#666;margin-left:4px;">(仅针对可见项)</span></label>
+                    <label><input id="reverse" type="checkbox"> 反选 <span style="font-size:11px;color:#666;margin-left:4px;">(仅针对可见项)</span></label>
                 </div>
             </div>
         `;
@@ -867,19 +947,32 @@
             finally { btn.classList.remove('disabled'); }
         });
 
+        $('#search_input')?.addEventListener('input', function() {
+            filterList(this.value);
+        });
+
         $('#selectAll')?.addEventListener('change', function () {
             const checked = this.checked;
-            $$('#setting input[type="checkbox"]').forEach((cb) => { cb.checked = checked; });
+            $$('#setting .checkbox').forEach((p) => {
+                if (p.style.display !== 'none') {
+                    const cb = p.querySelector('input[type="checkbox"]');
+                    if (cb) cb.checked = checked;
+                }
+            });
         });
 
         $('#reverse')?.addEventListener('change', function () {
-            $$('#setting input[type="checkbox"]').forEach((cb) => { cb.checked = !cb.checked; });
+            $$('#setting .checkbox').forEach((p) => {
+                if (p.style.display !== 'none') {
+                    const cb = p.querySelector('input[type="checkbox"]');
+                    if (cb) cb.checked = !cb.checked;
+                }
+            });
             const sa = $('#selectAll');
             if (sa) sa.checked = false;
             this.checked = false;
         });
 
-        // 手动 SteamID
         const manualInput = $('#manual_steam_id');
         const manualStatus = $('#manual_id_status');
         if (manualInput) {
@@ -1176,7 +1269,7 @@
             }
             #manual_steam_id {
                 flex: 1;
-                min-width: 160px;
+                min-width: 120px;
                 height: 26px;
                 padding: 0 10px;
                 background: #0e1419;
@@ -1221,6 +1314,23 @@
                 box-shadow: 0 0 8px rgba(102,192,244,.3);
             }
 
+            .mini_select {
+                height: 26px;
+                background: #0e1419;
+                border: 1px solid #2a475e;
+                color: #66c0f4;
+                border-radius: 3px;
+                padding: 0 4px;
+                font-size: 12px;
+                outline: none;
+                cursor: pointer;
+                transition: all .2s;
+            }
+            .mini_select:focus {
+                border-color: #66c0f4;
+                box-shadow: 0 0 0 2px rgba(102,192,244,.2);
+            }
+
             #pro {
                 min-height: 20px;
                 font-size: 13px;
@@ -1242,15 +1352,45 @@
                 min-height: 0;
                 box-shadow: inset 0 2px 8px rgba(0,0,0,.3);
             }
-            #setting {
+            #list_wrapper {
                 width: 50%;
+                display: flex;
+                flex-direction: column;
+                border-right: 1px dashed rgba(102,192,244,.15);
+                overflow: hidden;
+            }
+            #search_bar {
+                padding: 6px 8px;
+                border-bottom: 1px solid rgba(102,192,244,.1);
+                flex-shrink: 0;
+                background: rgba(0,0,0,0.15);
+            }
+            #search_input {
+                width: 100%;
+                box-sizing: border-box;
+                height: 26px;
+                background: #0e1419;
+                border: 1px solid #2a475e;
+                color: #c6d4df;
+                border-radius: 3px;
+                padding: 0 8px;
+                outline: none;
+                font-size: 12px;
+                transition: all .2s;
+            }
+            #search_input:focus {
+                border-color: #66c0f4;
+                box-shadow: 0 0 0 2px rgba(102,192,244,.2);
+            }
+            #search_input::placeholder { color: #4a5c6a; }
+            #setting {
+                flex: 1;
                 padding: 8px;
                 overflow-y: auto;
-                border-right: 1px dashed rgba(102,192,244,.15);
                 box-sizing: border-box;
             }
             #info {
-                flex: 1;
+                width: 50%;
                 padding: 8px;
                 overflow-y: auto;
                 box-sizing: border-box;
