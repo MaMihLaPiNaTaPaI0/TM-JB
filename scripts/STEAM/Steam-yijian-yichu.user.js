@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         steam一键取关鉴赏家+ 云存档检测，取关游戏，清空愿望单，极简全宽UI，支持时间/标签筛选
-// @version      6.8.6
+// @version      6.6.6
 // @description  steam一键取关鉴赏家，取关游戏，清空愿望单。（极简全宽UI，支持时间/标签筛选 + 精准云存档检测）
 // @match        *://store.steampowered.com/*
 // @match        *://steamcommunity.com/*
@@ -56,7 +56,7 @@
     'use strict';
 
     const pageWindow = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
-    const VERSION = '6.8.6';
+    const VERSION = '6.9.3';
 
     // ============================================================
     // 1. 基础工具
@@ -172,7 +172,7 @@
                 identity.accountId = Number(pw.g_AccountID) || 0;
             }
         } catch (e) { /* ignore */ }
-        
+
         const manual = getManualSteam64();
         if (manual) identity.steam64 = manual;
         return identity;
@@ -287,13 +287,13 @@
         if (ui.settingEl) ui.settingEl.innerHTML = '';
         if (ui.statusEl) ui.statusEl.innerHTML = '';
         const searchInput = $('#search_input');
-        if (searchInput) searchInput.value = ''; 
-        
+        if (searchInput) searchInput.value = '';
+
         const filterTime = $('#filter_time');
         if (filterTime) filterTime.value = 'all';
         const popover = $('#custom_date_popover');
         if (popover) popover.classList.remove('active');
-        
+
         const filterTag = $('#filter_tag');
         if (filterTag) {
             filterTag.innerHTML = '<option value="all">全部标签</option>';
@@ -464,7 +464,7 @@
 
         const apiKey = getApiKey();
         const url = `https://api.steampowered.com/IStoreService/GetTagList/v1/?language=schinese${apiKey ? `&key=${apiKey}` : ''}`;
-        
+
         try {
             const res = await gmRequest({ url, responseType: 'json', timeout: 15000 }, 1);
             const j = parseJson(res) || {};
@@ -480,7 +480,7 @@
 
     async function fillGameData(appids) {
         const dict = await getTagDictionary();
-        const BATCH_SIZE = 10; 
+        const BATCH_SIZE = 10;
         const CONCURRENCY = 3;
         const BATCH_GAP_MS = 400;
 
@@ -511,23 +511,23 @@
 
                     const j = parseJson(res) || {};
                     const items = (j.response && j.response.store_items) || [];
-                    
+
                     items.forEach((item) => {
                         if (!item || !item.appid) return;
                         const cb = $(`#setting input[value="${item.appid}"]`);
                         if (!cb) return;
                         const label = cb.closest('label');
-                        
+
                         if (item.name) {
                             const a = label && label.querySelector('a');
                             if (a) a.textContent = item.name;
                             cb.name = item.name;
                         }
-                        
+
                         if (dict && item.tags && Array.isArray(item.tags)) {
                             const tagsArr = item.tags.map(t => dict[t.tagid]).filter(Boolean);
                             if (tagsArr.length > 0) {
-                                cb.dataset.tags = tagsArr.join(','); 
+                                cb.dataset.tags = tagsArr.join(',');
                                 tagsArr.forEach(t => {
                                     if (!globalTags.has(t)) {
                                         globalTags.add(t);
@@ -543,13 +543,13 @@
         };
 
         await Promise.all(Array.from({ length: Math.min(CONCURRENCY, batches.length) }, runBatch));
-        
+
         if (tagUpdated) {
             const filterTag = $('#filter_tag');
             if (filterTag) {
                 const currentVal = filterTag.value;
                 const sortedTags = Array.from(globalTags).sort();
-                filterTag.innerHTML = '<option value="all">全部标签</option>' + 
+                filterTag.innerHTML = '<option value="all">全部标签</option>' +
                     sortedTags.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
                 if (sortedTags.includes(currentVal) || currentVal === 'all') {
                     filterTag.value = currentVal;
@@ -579,7 +579,7 @@
                 if (sa) sa.checked = false;
             });
             label.appendChild(cb);
-            
+
             if (showLink === 'curator') {
                 const a = document.createElement('a');
                 a.href = `https://store.steampowered.com/curator/${item.id}`;
@@ -591,7 +591,7 @@
                 a.href = `https://steamcommunity.com/app/${item.id}`;
                 a.target = '_blank'; a.rel = 'noopener';
                 a.textContent = item.name;
-                a.style.flex = '1'; 
+                a.style.flex = '1';
                 a.style.overflow = 'hidden';
                 a.style.textOverflow = 'ellipsis';
                 a.style.whiteSpace = 'nowrap';
@@ -621,10 +621,10 @@
         const kw = ($('#search_input')?.value || '').toLowerCase().trim();
         const timeMode = $('#filter_time')?.value || 'all';
         const tagFilter = $('#filter_tag')?.value || 'all';
-        
+
         let startTime = 0, endTime = Infinity;
-        const now = Date.now() / 1000; 
-        
+        const now = Date.now() / 1000;
+
         if (timeMode !== 'all' && timeMode !== 'custom') {
             if (timeMode === '7') startTime = now - 7 * 24 * 3600;
             else if (timeMode === '30') startTime = now - 30 * 24 * 3600;
@@ -640,11 +640,11 @@
             const cb = p.querySelector('input[type="checkbox"]');
             if (!cb) return;
             let show = true;
-            
+
             const name = (cb.name || '').toLowerCase();
             const id = (cb.value || '').toLowerCase();
             if (kw && !name.includes(kw) && !id.includes(kw)) show = false;
-            
+
             if (show && (timeMode !== 'all')) {
                 const dStr = cb.dataset.date;
                 if (!dStr) show = false;
@@ -653,7 +653,7 @@
                     if (d < startTime || d > endTime) show = false;
                 }
             }
-            
+
             if (show && tagFilter !== 'all') {
                 const tagsStr = cb.dataset.tags || '';
                 if (!tagsStr.split(',').includes(tagFilter)) show = false;
@@ -806,13 +806,13 @@
     async function injectAppPageButton(retry = 10) {
         if (!/store\.steampowered\.com\/app\/\d+/.test(location.href)) return;
         if ($('.queue_btn_remove')) return;
-        
+
         const target = $('div.queue_control_button.queue_btn_ignore');
         if (!target) {
             if (retry > 0) setTimeout(() => injectAppPageButton(retry - 1), 800);
             return;
         }
-        
+
         // 一键移除按钮
         const wrapper = document.createElement('div');
         wrapper.className = 'queue_control_button queue_btn_remove';
@@ -836,7 +836,7 @@
             const res = await fetch(`https://store.steampowered.com/api/appdetails?appids=${appid}&filters=categories&l=schinese&t=${Date.now()}`);
             const j = await res.json();
             const data = j[appid];
-            
+
             if (data && data.success && data.data && data.data.categories) {
                 hasCloud = data.data.categories.some(c => c.id === 23);
             }
@@ -846,13 +846,13 @@
 
         // 渲染 UI
         const cloudUrl = `https://store.steampowered.com/account/remotestorageapp/?appid=${appid}&index=0`;
-        
-        // 1. 在“一键移除”旁边注入云存档按钮
+
+        // 1. 在“一键移除”旁边注入云存档按钮 (无论有没有都允许点击跳转)
         const cloudWrapper = document.createElement('div');
         cloudWrapper.className = 'queue_control_button queue_btn_cloud';
         cloudWrapper.style.marginLeft = '5px';
         cloudWrapper.innerHTML = `
-            <a class="btnv6_blue_hoverfade btn_medium ${hasCloud ? 'rm-cloud-active' : 'rm-cloud-disabled'}" href="${hasCloud ? cloudUrl : 'javascript:void(0)'}" ${hasCloud ? 'target="_blank"' : ''} data-tooltip-text="${hasCloud ? '查看当前游戏的云端存档文件' : '该游戏不支持云存档'}">
+            <a class="btnv6_blue_hoverfade btn_medium ${hasCloud ? 'rm-cloud-active' : 'rm-cloud-disabled'}" href="${cloudUrl}" target="_blank" data-tooltip-text="${hasCloud ? '查看当前游戏的云端存档文件' : '该游戏可能不支持云存档，点击仍可进入管理页面'}">
                 <span>☁️ ${hasCloud ? '有云存档' : '无云存档'}</span>
             </a>`;
         wrapper.insertAdjacentElement('afterend', cloudWrapper);
@@ -863,7 +863,7 @@
             if (navBtn) navBtn.innerHTML = '一键移除 <span style="font-size:12px;color:#66c0f4;">[☁️]</span>';
         }
 
-        // 3. 更新弹窗内的云存档按钮状态
+        // 3. 更新弹窗内的云存档按钮状态 (强制指向 cloudUrl)
         const modalCloudBtn = $('#cloudsave_btn');
         if (modalCloudBtn) {
             if (hasCloud) {
@@ -874,7 +874,7 @@
                 modalCloudBtn.classList.remove('rm-btn-active');
                 modalCloudBtn.textContent = '☁️ 当前游戏无云存档';
                 modalCloudBtn.style.opacity = '0.6';
-                modalCloudBtn.href = 'javascript:void(0)';
+                modalCloudBtn.href = cloudUrl;
             }
         }
     }
@@ -910,7 +910,7 @@
                     <a id="remove_close" class="rm-close" title="关闭">×</a>
                 </div>
             </div>
-            
+
             <div class="rm-toolbar">
                 <div class="rm-toolbar-group" style="position:relative;">
                     <a id="toggle_settings" class="rm-btn rm-btn-blue">⚙️ 配置</a>
@@ -957,13 +957,13 @@
                 <select id="filter_tag" class="rm-select">
                     <option value="all">全部标签</option>
                 </select>
-                
+
                 <!-- 愿望单源直接展示在主界面 -->
                 <select id="wishlist_source_mode" class="rm-select" title="愿望单数据来源">
                     <option value="api">API (带时间)</option>
                     <option value="store">商店 (纯ID)</option>
                 </select>
-                
+
                 <div id="custom_date_popover">
                     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
                         <span style="font-size:11px;color:#8f98a0;">自定义时间</span>
@@ -1042,7 +1042,7 @@
         ui.statusEl = $('#status_bar');
 
         $('#remove_close')?.addEventListener('click', hideModal);
-        
+
         // 云存档按钮默认逻辑（如果是非 App 页）
         const cloudsaveBtn = $('#cloudsave_btn');
         if (cloudsaveBtn && !/store\.steampowered\.com\/app\/\d+/.test(location.href)) {
@@ -1094,7 +1094,7 @@
         });
 
         $('#search_input')?.addEventListener('input', applyFilters);
-        
+
         $('#filter_time')?.addEventListener('change', function() {
             const popover = $('#custom_date_popover');
             if (this.value === 'custom') popover.classList.add('active');
@@ -1107,7 +1107,7 @@
             $('#filter_time').value = 'all';
             applyFilters();
         });
-        
+
         $('#apply_date_btn')?.addEventListener('click', () => {
             $('#custom_date_popover').classList.remove('active');
             applyFilters();
@@ -1139,7 +1139,7 @@
         // 配置项修改
         const manualInput = $('#manual_steam_id');
         const apiKeyInput = $('#api_key_input');
-        
+
         if (manualInput) {
             const saved = GM_getValue(MANUAL_ID_KEY, '') || '';
             if (saved) manualInput.value = saved;
@@ -1162,7 +1162,7 @@
                 }
             });
         }
-        
+
         if (apiKeyInput) {
             const saved = GM_getValue(API_KEY, '') || '';
             if (saved) apiKeyInput.value = saved;
@@ -1212,9 +1212,9 @@
             }
 
             /* 云存档按钮在主页面的状态 */
-            .rm-cloud-active { background: linear-gradient(180deg, #5ba0e9 0%, #4a90d9 100%) !important; color: #fff !important; border-color: #66c0f4 !important; }
+            .rm-cloud-active { background: linear-gradient(180deg, #5ba0e9 0%, #4a90d9 100%) !important; color: #fff !important; border-color: #66c0f4 !important; cursor: pointer; }
             .rm-cloud-active:hover { background: linear-gradient(180deg, #7fd0ff 0%, #5ba0e9 100%) !important; }
-            .rm-cloud-disabled { background: #2a475e !important; color: #666 !important; border-color: #1b2838 !important; cursor: not-allowed; }
+            .rm-cloud-disabled { background: #2a475e !important; color: #666 !important; border-color: #1b2838 !important; cursor: pointer; }
 
             #remove {
                 background: linear-gradient(180deg, #1b2838 0%, #16202d 100%);
@@ -1272,7 +1272,7 @@
             }
             .rm-btn-blue { background: linear-gradient(180deg, #2a475e 0%, #1e3a4c 100%); color: #8fbcdf; border: 1px solid #3a6a8a; }
             .rm-btn-blue:hover { background: linear-gradient(180deg, #3a6a8a 0%, #2a475e 100%); color: #fff; border-color: #66c0f4; }
-            
+
             .rm-btn.rm-btn-active { background: linear-gradient(180deg, #5ba0e9 0%, #4a90d9 100%); color: #fff; border-color: #66c0f4; }
             .rm-btn.rm-btn-active:hover { background: linear-gradient(180deg, #7fd0ff 0%, #5ba0e9 100%); }
 
