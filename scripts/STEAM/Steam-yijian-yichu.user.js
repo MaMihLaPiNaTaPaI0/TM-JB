@@ -1,10 +1,9 @@
 // ==UserScript==
-// @name         Steam 一键移除（取关鉴赏家 / 取关游戏 / 清空愿望单）
-// @version      6.6.8
-// @description  steam一键取关鉴赏家，取关游戏，清空愿望单。（美化 + 手动 SteamID + 搜索 + 愿望单时间获取）
+// @name         steam一键取关鉴赏家+ 云存档检测，取关游戏，清空愿望单，极简全宽UI，支持时间/标签筛选
+// @version      6.8.6
+// @description  steam一键取关鉴赏家，取关游戏，清空愿望单。（极简全宽UI，支持时间/标签筛选 + 精准云存档检测）
 // @match        *://store.steampowered.com/*
 // @match        *://steamcommunity.com/*
-
 
 // @updateURL    https://raw.githubusercontent.com/MaMihLaPiNaTaPaI0/TM-JB/main/scripts/STEAM/Steam-yijian-yichu.user.js
 // @downloadURL  https://raw.githubusercontent.com/MaMihLaPiNaTaPaI0/TM-JB/main/scripts/STEAM/Steam-yijian-yichu.user.js
@@ -43,20 +42,21 @@
 // 由 MaMihLaPiNaTaPaI0 在原脚本基础上做了以下改动：
 //   1. 修复"已登录却提示请先登录"——unsafeWindow + GM_cookie 读 HttpOnly
 //   2. 修复"关注游戏列表总是空"——改用 dynamicstore 的 rgFollowedApps
-//   3. 修复"愿望单只显示数字"——用 IStoreBrowseService/GetItems 批量补全
-//   4. 新增手动输入 SteamID，保存后持久化
-//   5. UI 全面美化（弹窗 + 顶部菜单按钮），保持原生 supernav 布局
-//   6. 取关 / 移除改为并发池 4 路 + 失败重试
-//   7. 全站原生 DOM，不依赖 jQuery
-//   8. 增加游戏名/AppID 实时搜索，全选/反选仅针对可见项
-//   9. 新增愿望单 API 获取方式，支持显示添加时间并按时间倒序排列
+//   3. 修复"愿望单只显示数字"——用 GetItems 批量补全
+//   4. 新增手动输入 SteamID、API Key（用于标签），保存后持久化
+//   5. UI 彻底重构：1200px宽大弹窗、极简双行头部、配置项折叠抽屉、底部状态栏
+//   6. 深度整合云存档检测：改用原生 fetch 请求 API，精准识别 category_id 23
+//   7. 将愿望单数据源选项直接展示在主界面筛选栏，方便切换
+//   8. 取关 / 移除改为并发池 4 路 + 失败重试
+//   9. 全站原生 DOM，不依赖 jQuery
+//  10. 增加按时间范围（含至今）、按游戏标签的多维度筛选功能
 // ============================================================
 
 (function () {
     'use strict';
 
     const pageWindow = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
-    const VERSION = '6.6.8';
+    const VERSION = '6.8.6';
 
     // ============================================================
     // 1. 基础工具
@@ -65,16 +65,6 @@
     const $ = (sel, root = document) => root.querySelector(sel);
     const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-    function uniqueBy(arr, keyFn) {
-        const seen = new Set();
-        return arr.filter((x) => {
-            const k = typeof keyFn === 'function' ? keyFn(x) : x[keyFn];
-            if (seen.has(k)) return false;
-            seen.add(k);
-            return true;
-        });
-    }
 
     function escapeHtml(s) {
         return String(s).replace(/[&<>"']/g, (c) => ({
@@ -143,16 +133,21 @@
     }
 
     // ============================================================
-    // 3. 身份解析
+    // 3. 身份与设置
     // ============================================================
 
     const identity = { steam64: '', persona: '', accountId: 0 };
     const MANUAL_ID_KEY = 'manual_steam64';
+    const API_KEY = 'steam_api_key';
     let steam64Promise = null;
 
     function getManualSteam64() {
         const v = String(GM_getValue(MANUAL_ID_KEY, '') || '').trim();
         return /^\d{17}$/.test(v) ? v : '';
+    }
+
+    function getApiKey() {
+        return String(GM_getValue(API_KEY, '') || '').trim();
     }
 
     function resolveIdentityFast() {
@@ -170,10 +165,6 @@
                     identity.steam64 = identity.steam64 || String(pd.steamid);
                 }
                 if (pd.personaname) identity.persona = pd.personaname;
-                if (pd.url) {
-                    const m = String(pd.url).match(/\/profiles\/(\d{17})/);
-                    if (m) identity.steam64 = identity.steam64 || m[1];
-                }
             }
         } catch (e) { /* ignore */ }
         try {
@@ -181,10 +172,7 @@
                 identity.accountId = Number(pw.g_AccountID) || 0;
             }
         } catch (e) { /* ignore */ }
-        if (!identity.persona && identity.accountId) {
-            const el = $(`a[data-miniprofile="${identity.accountId}"]`);
-            if (el) identity.persona = el.textContent.trim();
-        }
+        
         const manual = getManualSteam64();
         if (manual) identity.steam64 = manual;
         return identity;
@@ -236,10 +224,7 @@
                     }
                     resolve('');
                 });
-            } catch (e) {
-                console.warn('[steam一键移除] GM_cookie.list 调用异常:', e);
-                resolve('');
-            }
+            } catch (e) { resolve(''); }
         });
     }
 
@@ -253,18 +238,12 @@
 
             try {
                 const fromGm = await getSteam64FromGMCookie();
-                if (fromGm) {
-                    identity.steam64 = fromGm;
-                    return fromGm;
-                }
-            } catch (e) { console.warn('[steam一键移除] GM_cookie 读取失败:', e); }
+                if (fromGm) { identity.steam64 = fromGm; return fromGm; }
+            } catch (e) { /* ignore */ }
 
             try {
                 const match = document.cookie.match(/(?:^|;\s*)steamLoginSecure=(\d{17})/);
-                if (match) {
-                    identity.steam64 = match[1];
-                    return match[1];
-                }
+                if (match) { identity.steam64 = match[1]; return match[1]; }
             } catch (e) { /* ignore */ }
 
             try {
@@ -275,15 +254,11 @@
                 }, 1);
                 const j = parseJson(res) || {};
                 const sid = String(j.steamid || '');
-                if (/^\d{17}$/.test(sid)) {
-                    identity.steam64 = sid;
-                    return sid;
-                }
-            } catch (e) { console.warn('[steam一键移除] userdata 获取 steamid 失败:', e); }
+                if (/^\d{17}$/.test(sid)) { identity.steam64 = sid; return sid; }
+            } catch (e) { /* ignore */ }
 
             return '';
         })();
-
         return steam64Promise;
     }
 
@@ -297,28 +272,34 @@
     }
 
     // ============================================================
-    // 4. UI 辅助
+    // 4. UI 辅助与状态栏
     // ============================================================
 
-    const ui = { settingEl: null, infoEl: null, proEl: null };
-
-    function setProgress(text) { if (ui.proEl) ui.proEl.innerHTML = text; }
+    const ui = { settingEl: null, statusEl: null };
 
     function appendInfo(html) {
-        if (!ui.infoEl) return null;
-        const p = document.createElement('p');
-        p.innerHTML = html;
-        ui.infoEl.appendChild(p);
-        p.scrollIntoView({ block: 'nearest' });
-        return p;
+        if (!ui.statusEl) return;
+        ui.statusEl.innerHTML = html;
+        ui.statusEl.scrollLeft = ui.statusEl.scrollWidth;
     }
 
     function resetListUI() {
         if (ui.settingEl) ui.settingEl.innerHTML = '';
-        if (ui.infoEl) ui.infoEl.innerHTML = '';
-        if (ui.proEl) ui.proEl.innerHTML = '';
+        if (ui.statusEl) ui.statusEl.innerHTML = '';
         const searchInput = $('#search_input');
-        if (searchInput) searchInput.value = '';
+        if (searchInput) searchInput.value = ''; 
+        
+        const filterTime = $('#filter_time');
+        if (filterTime) filterTime.value = 'all';
+        const popover = $('#custom_date_popover');
+        if (popover) popover.classList.remove('active');
+        
+        const filterTag = $('#filter_tag');
+        if (filterTag) {
+            filterTag.innerHTML = '<option value="all">全部标签</option>';
+            filterTag.value = 'all';
+        }
+
         $$('.next').forEach((el) => el.classList.add('disabled'));
         const sa = $('#selectAll'); if (sa) sa.checked = false;
         const rev = $('#reverse'); if (rev) rev.checked = false;
@@ -367,7 +348,7 @@
 
     async function getCurators() {
         resetListUI();
-        const p = appendInfo('获取鉴赏家列表...');
+        appendInfo('获取鉴赏家列表...');
         try {
             const data = await fetchUserData();
             const curatorsMap = (data && data.rgCurators) || {};
@@ -375,52 +356,53 @@
                 .filter((c) => c && c.clanid)
                 .map((c) => ({ id: String(c.clanid), name: c.name || String(c.clanid) }));
             if (!list.length) {
-                p.innerHTML += ' <span class="rm-warn">空列表</span>';
+                appendInfo(' <span class="rm-warn">鉴赏家列表为空</span>');
                 return;
             }
             renderCheckboxList(list, 'curator');
             $('#unf_c')?.classList.remove('disabled');
-            p.innerHTML += ' <span class="rm-ok">成功</span>';
+            appendInfo(` <span class="rm-ok">获取成功</span> 共 ${list.length} 个鉴赏家`);
         } catch (e) {
             console.error(e);
-            p.innerHTML += ` <span class="rm-err">失败</span> ${escapeHtml(e.message)}`;
+            appendInfo(` <span class="rm-err">获取失败</span> ${escapeHtml(e.message)}`);
         }
     }
 
     async function getFollowGames() {
         resetListUI();
-        const p = appendInfo('获取已关注游戏列表...');
+        appendInfo('获取已关注游戏列表...');
         try {
             const data = await fetchUserData();
             const followedAppids = ((data && data.rgFollowedApps) || []).map(String);
 
             if (!followedAppids.length) {
-                p.innerHTML += ' <span class="rm-warn">空列表</span>';
+                appendInfo(' <span class="rm-warn">关注列表为空</span>');
                 return;
             }
 
             renderCheckboxList(followedAppids.map((id) => ({ id, name: id })), 'app');
             $('#unf_g')?.classList.remove('disabled');
-            p.innerHTML += ` <span class="rm-ok">成功</span> 共 ${followedAppids.length} 个，加载游戏名中...`;
+            appendInfo(` <span class="rm-ok">获取成功</span> 共 ${followedAppids.length} 个，加载详情中...`);
 
-            fillGameNames(followedAppids).then(() => {
-                p.innerHTML += ' <span class="rm-ok">完成</span>';
+            fillGameData(followedAppids).then(() => {
+                appendInfo(` <span class="rm-ok">全部加载完成</span> 共 ${followedAppids.length} 个`);
             });
         } catch (e) {
             console.error(e);
-            p.innerHTML += ` <span class="rm-err">失败</span> ${escapeHtml(e.message)}`;
+            appendInfo(` <span class="rm-err">获取失败</span> ${escapeHtml(e.message)}`);
         }
     }
 
     async function getWishlist() {
         resetListUI();
-        const p = appendInfo('获取愿望单列表...');
+        appendInfo('获取愿望单列表...');
         try {
             const mode = $('#wishlist_source_mode')?.value || 'api';
             let list = [];
+            let hasTime = false;
 
             if (mode === 'api') {
-                p.innerHTML += ' [API 获取] ';
+                appendInfo(' [API 获取] 正在拉取...');
                 const steam64 = await ensureSteam64();
                 if (!steam64) throw new Error('未能获取 steam64ID');
 
@@ -433,7 +415,7 @@
                 const items = (j.response && j.response.items) || [];
 
                 if (items.length > 0) {
-                    // 按添加时间降序排序，最新的在最前面
+                    hasTime = true;
                     items.sort((a, b) => (b.date_added || 0) - (a.date_added || 0));
                     list = items.map(it => ({
                         id: String(it.appid),
@@ -441,39 +423,64 @@
                         date_added: it.date_added
                     }));
                 } else {
-                    p.innerHTML += '<span class="rm-warn">API 返回空(可能私密)，降级获取...</span> ';
+                    appendInfo('<span class="rm-warn">API 返回空(可能私密)，降级获取...</span>');
                     const data = await fetchUserData();
                     const appids = ((data && data.rgWishlist) || []).map(String);
                     list = appids.map(id => ({ id, name: id }));
                 }
             } else {
-                p.innerHTML += ' [商店获取] ';
+                appendInfo(' [商店获取] 正在拉取...');
                 const data = await fetchUserData();
                 const appids = ((data && data.rgWishlist) || []).map(String);
                 list = appids.map(id => ({ id, name: id }));
             }
 
             if (!list.length) {
-                p.innerHTML += ' <span class="rm-warn">空列表</span>';
+                appendInfo(' <span class="rm-warn">愿望单为空</span>');
                 return;
             }
 
             renderCheckboxList(list, 'app');
             $('#rem_g')?.classList.remove('disabled');
-            p.innerHTML += ` <span class="rm-ok">成功</span> 共 ${list.length} 个，加载游戏名中...`;
+            appendInfo(` <span class="rm-ok">获取成功</span> 共 ${list.length} 个，加载详情中...`);
 
             const appids = list.map(it => it.id);
-            fillGameNames(appids).then(() => {
-                p.innerHTML += ' <span class="rm-ok">完成</span>';
+            fillGameData(appids).then(() => {
+                appendInfo(` <span class="rm-ok">全部加载完成</span> 共 ${list.length} 个`);
             });
         } catch (e) {
             console.error(e);
-            p.innerHTML += ` <span class="rm-err">失败</span> ${escapeHtml(e.message)}`;
+            appendInfo(` <span class="rm-err">获取失败</span> ${escapeHtml(e.message)}`);
         }
     }
 
-    async function fillGameNames(appids) {
-        const BATCH_SIZE = 100;
+    const globalTags = new Set();
+    let tagDictionary = null;
+
+    async function getTagDictionary() {
+        if (tagDictionary) return tagDictionary;
+        const cache = GM_getValue('steam_tag_dict', null);
+        if (cache) { tagDictionary = cache; return tagDictionary; }
+
+        const apiKey = getApiKey();
+        const url = `https://api.steampowered.com/IStoreService/GetTagList/v1/?language=schinese${apiKey ? `&key=${apiKey}` : ''}`;
+        
+        try {
+            const res = await gmRequest({ url, responseType: 'json', timeout: 15000 }, 1);
+            const j = parseJson(res) || {};
+            if (j.response && j.response.tags) {
+                tagDictionary = {};
+                j.response.tags.forEach(t => { tagDictionary[t.tagid] = t.name; });
+                GM_setValue('steam_tag_dict', tagDictionary);
+                return tagDictionary;
+            }
+        } catch (e) {}
+        return null;
+    }
+
+    async function fillGameData(appids) {
+        const dict = await getTagDictionary();
+        const BATCH_SIZE = 10; 
         const CONCURRENCY = 3;
         const BATCH_GAP_MS = 400;
 
@@ -484,6 +491,7 @@
         if (!batches.length) return true;
 
         let batchIndex = 0;
+        let tagUpdated = false;
 
         const runBatch = async () => {
             while (batchIndex < batches.length) {
@@ -491,7 +499,7 @@
                 const inputJson = JSON.stringify({
                     ids: batch.map((id) => ({ appid: Number(id) })),
                     context: { language: 'schinese', country_code: 'CN' },
-                    data_request: { include_basic_info: true },
+                    data_request: { include_basic_info: true, include_tag_count: 20 },
                 });
 
                 try {
@@ -503,34 +511,54 @@
 
                     const j = parseJson(res) || {};
                     const items = (j.response && j.response.store_items) || [];
+                    
                     items.forEach((item) => {
-                        if (!item || !item.appid || !item.name) return;
+                        if (!item || !item.appid) return;
                         const cb = $(`#setting input[value="${item.appid}"]`);
                         if (!cb) return;
                         const label = cb.closest('label');
-                        const a = label && label.querySelector('a');
-                        if (a) a.textContent = item.name;
-                        cb.name = item.name;
+                        
+                        if (item.name) {
+                            const a = label && label.querySelector('a');
+                            if (a) a.textContent = item.name;
+                            cb.name = item.name;
+                        }
+                        
+                        if (dict && item.tags && Array.isArray(item.tags)) {
+                            const tagsArr = item.tags.map(t => dict[t.tagid]).filter(Boolean);
+                            if (tagsArr.length > 0) {
+                                cb.dataset.tags = tagsArr.join(','); 
+                                tagsArr.forEach(t => {
+                                    if (!globalTags.has(t)) {
+                                        globalTags.add(t);
+                                        tagUpdated = true;
+                                    }
+                                });
+                            }
+                        }
                     });
-                } catch (e) {
-                    console.warn('[steam一键移除] GetItems 批次失败:', e);
-                }
-
-                if (batchIndex < batches.length) {
-                    await sleep(BATCH_GAP_MS);
-                }
+                } catch (e) { }
+                if (batchIndex < batches.length) await sleep(BATCH_GAP_MS);
             }
         };
 
-        await Promise.all(
-            Array.from({ length: Math.min(CONCURRENCY, batches.length) }, runBatch)
-        );
-
-        const searchInput = $('#search_input');
-        if (searchInput && searchInput.value) {
-            filterList(searchInput.value);
+        await Promise.all(Array.from({ length: Math.min(CONCURRENCY, batches.length) }, runBatch));
+        
+        if (tagUpdated) {
+            const filterTag = $('#filter_tag');
+            if (filterTag) {
+                const currentVal = filterTag.value;
+                const sortedTags = Array.from(globalTags).sort();
+                filterTag.innerHTML = '<option value="all">全部标签</option>' + 
+                    sortedTags.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
+                if (sortedTags.includes(currentVal) || currentVal === 'all') {
+                    filterTag.value = currentVal;
+                } else {
+                    filterTag.value = 'all';
+                }
+            }
         }
-
+        applyFilters();
         return true;
     }
 
@@ -544,12 +572,14 @@
             cb.type = 'checkbox';
             cb.name = item.name;
             cb.value = item.id;
+            if (item.date_added) cb.dataset.date = item.date_added;
+
             cb.addEventListener('change', () => {
                 const sa = $('#selectAll');
                 if (sa) sa.checked = false;
             });
             label.appendChild(cb);
-
+            
             if (showLink === 'curator') {
                 const a = document.createElement('a');
                 a.href = `https://store.steampowered.com/curator/${item.id}`;
@@ -561,17 +591,15 @@
                 a.href = `https://steamcommunity.com/app/${item.id}`;
                 a.target = '_blank'; a.rel = 'noopener';
                 a.textContent = item.name;
-                // 如果文字太长，允许文字被截断，给日期腾出空间
-                a.style.flex = '1';
+                a.style.flex = '1'; 
                 a.style.overflow = 'hidden';
                 a.style.textOverflow = 'ellipsis';
                 a.style.whiteSpace = 'nowrap';
                 label.appendChild(a);
 
-                // 如果有添加时间，追加在右边
                 if (item.date_added) {
                     const dateSpan = document.createElement('span');
-                    dateSpan.style.cssText = 'font-size: 11px; color: #8f98a0; margin-left: auto; flex-shrink: 0; padding-left: 8px;';
+                    dateSpan.style.cssText = 'font-size: 11px; color: #8f98a0; margin-left: auto; flex-shrink: 0; padding-left: 12px;';
                     const date = new Date(item.date_added * 1000);
                     const y = date.getFullYear();
                     const m = String(date.getMonth() + 1).padStart(2, '0');
@@ -589,18 +617,49 @@
         ui.settingEl.appendChild(frag);
     }
 
-    function filterList(keyword) {
-        const kw = keyword.toLowerCase().trim();
+    function applyFilters() {
+        const kw = ($('#search_input')?.value || '').toLowerCase().trim();
+        const timeMode = $('#filter_time')?.value || 'all';
+        const tagFilter = $('#filter_tag')?.value || 'all';
+        
+        let startTime = 0, endTime = Infinity;
+        const now = Date.now() / 1000; 
+        
+        if (timeMode !== 'all' && timeMode !== 'custom') {
+            if (timeMode === '7') startTime = now - 7 * 24 * 3600;
+            else if (timeMode === '30') startTime = now - 30 * 24 * 3600;
+            else if (timeMode === 'future') startTime = now;
+        } else if (timeMode === 'custom') {
+            const startVal = $('#date_start')?.value;
+            const endVal = $('#date_end')?.value;
+            if (startVal) startTime = new Date(startVal).getTime() / 1000;
+            if (endVal) endTime = new Date(endVal).getTime() / 1000 + 86399;
+        }
+
         $$('#setting .checkbox').forEach(p => {
             const cb = p.querySelector('input[type="checkbox"]');
             if (!cb) return;
+            let show = true;
+            
             const name = (cb.name || '').toLowerCase();
             const id = (cb.value || '').toLowerCase();
-            if (!kw || name.includes(kw) || id.includes(kw)) {
-                p.style.display = '';
-            } else {
-                p.style.display = 'none';
+            if (kw && !name.includes(kw) && !id.includes(kw)) show = false;
+            
+            if (show && (timeMode !== 'all')) {
+                const dStr = cb.dataset.date;
+                if (!dStr) show = false;
+                else {
+                    const d = parseInt(dStr, 10);
+                    if (d < startTime || d > endTime) show = false;
+                }
             }
+            
+            if (show && tagFilter !== 'all') {
+                const tagsStr = cb.dataset.tags || '';
+                if (!tagsStr.split(',').includes(tagFilter)) show = false;
+            }
+
+            p.style.display = show ? '' : 'none';
         });
     }
 
@@ -618,7 +677,6 @@
         const sid = getSessionId();
         let okCount = 0, failCount = 0;
         await runLimited(list, 4, async (c) => {
-            const p = appendInfo(`取关鉴赏家 <a href="https://store.steampowered.com/curator/${escapeHtml(c.id)}" target="_blank" rel="noopener">${escapeHtml(c.name)}</a>...`);
             try {
                 const res = await gmRequest({
                     method: 'POST',
@@ -629,23 +687,21 @@
                 }, 1);
                 const j = parseJson(res) || {};
                 const ok = (j.success && j.success.success === 1) || j.success === 1 || j.success === true;
-                if (ok) { okCount++; p.innerHTML += ' <span class="rm-ok">成功</span>'; }
-                else { failCount++; p.innerHTML += ' <span class="rm-err">失败</span>'; }
+                if (ok) { okCount++; appendInfo(`<span class="rm-ok">成功</span> 取关 ${escapeHtml(c.name)}`); }
+                else { failCount++; appendInfo(`<span class="rm-err">失败</span> 取关 ${escapeHtml(c.name)}`); }
             } catch (e) {
-                failCount++;
-                p.innerHTML += ' <span class="rm-err">失败</span>';
+                failCount++; appendInfo(`<span class="rm-err">失败</span> 取关 ${escapeHtml(c.name)}`);
             }
         }, (done, total) => {
-            setProgress(`取关鉴赏家进度: <span class="rm-prog">${done}</span> / ${total}`);
+            appendInfo(`进度: <span class="rm-prog">${done}</span> / ${total}`);
         });
-        appendInfo(`<span class="rm-ok">完成</span> 成功 <span class="rm-ok">${okCount}</span> 个，失败 <span class="rm-err">${failCount}</span> 个。 <a href="https://store.steampowered.com/curators/mycurators/" target="_blank" rel="noopener">查看结果 →</a>`);
+        appendInfo(`<span class="rm-ok">完成</span> 成功 ${okCount} 个，失败 ${failCount} 个。<a href="https://store.steampowered.com/curators/mycurators/" target="_blank" rel="noopener">查看结果</a>`);
     }
 
     async function unfollowGames(list) {
         const sid = GM_getValue('session_id', '') || getSessionId();
         let okCount = 0, failCount = 0;
         await runLimited(list, 4, async (g) => {
-            const p = appendInfo(`取关游戏 <a href="https://store.steampowered.com/app/${escapeHtml(g.id)}" target="_blank" rel="noopener">${escapeHtml(g.name)}</a>...`);
             try {
                 const res = await gmRequest({
                     method: 'POST',
@@ -655,33 +711,27 @@
                 }, 1);
                 const text = (res.responseText || '').trim();
                 if (text === 'null' || text === 'true') {
-                    okCount++; p.innerHTML += ' <span class="rm-ok">成功</span>';
+                    okCount++; appendInfo(`<span class="rm-ok">成功</span> 取关 ${escapeHtml(g.name)}`);
                 } else {
-                    failCount++; p.innerHTML += ' <span class="rm-err">失败</span>';
+                    failCount++; appendInfo(`<span class="rm-err">失败</span> 取关 ${escapeHtml(g.name)}`);
                 }
             } catch (e) {
-                failCount++; p.innerHTML += ' <span class="rm-err">失败</span>';
+                failCount++; appendInfo(`<span class="rm-err">失败</span> 取关 ${escapeHtml(g.name)}`);
             }
         }, (done, total) => {
-            setProgress(`取关游戏进度: <span class="rm-prog">${done}</span> / ${total}`);
+            appendInfo(`进度: <span class="rm-prog">${done}</span> / ${total}`);
         });
         const steam64 = await ensureSteam64();
-        const link = steam64
-            ? `https://steamcommunity.com/profiles/${steam64}/followedgames/`
-            : 'https://steamcommunity.com/my/followedgames/';
-        appendInfo(`<span class="rm-ok">完成</span> 成功 <span class="rm-ok">${okCount}</span> 个，失败 <span class="rm-err">${failCount}</span> 个。 <a href="${link}" target="_blank" rel="noopener">查看结果 →</a>`);
+        const link = steam64 ? `https://steamcommunity.com/profiles/${steam64}/followedgames/` : 'https://steamcommunity.com/my/followedgames/';
+        appendInfo(`<span class="rm-ok">完成</span> 成功 ${okCount} 个，失败 ${failCount} 个。<a href="${link}" target="_blank" rel="noopener">查看结果</a>`);
     }
 
     async function removeWishlistBatch(appids) {
         const steam64 = await ensureSteam64();
-        if (!steam64) {
-            toast('未能获取 steam64ID，请在弹窗顶部手动填写', true);
-            return;
-        }
+        if (!steam64) { toast('未能获取 steam64ID，请在设置中手动填写', true); return; }
         const sid = getSessionId();
         let okCount = 0, failCount = 0;
         await runLimited(appids, 4, async (appid) => {
-            const p = appendInfo(`移除愿望单游戏 <a href="https://store.steampowered.com/app/${escapeHtml(appid)}" target="_blank" rel="noopener">${escapeHtml(appid)}</a>...`);
             try {
                 const res = await gmRequest({
                     method: 'POST',
@@ -692,21 +742,21 @@
                 }, 1);
                 const j = parseJson(res) || {};
                 if (j.success == 1 || j.success === true) {
-                    okCount++; p.innerHTML += ' <span class="rm-ok">成功</span>';
+                    okCount++; appendInfo(`<span class="rm-ok">成功</span> 移除 ID: ${appid}`);
                 } else {
-                    failCount++; p.innerHTML += ' <span class="rm-err">失败</span>';
+                    failCount++; appendInfo(`<span class="rm-err">失败</span> 移除 ID: ${appid}`);
                 }
             } catch (e) {
-                failCount++; p.innerHTML += ' <span class="rm-err">失败</span>';
+                failCount++; appendInfo(`<span class="rm-err">失败</span> 移除 ID: ${appid}`);
             }
         }, (done, total) => {
-            setProgress(`移除愿望单进度: <span class="rm-prog">${done}</span> / ${total}`);
+            appendInfo(`进度: <span class="rm-prog">${done}</span> / ${total}`);
         });
-        appendInfo(`<span class="rm-ok">完成</span> 成功 <span class="rm-ok">${okCount}</span> 个，失败 <span class="rm-err">${failCount}</span> 个。 <a href="https://store.steampowered.com/wishlist/profiles/${steam64}/" target="_blank" rel="noopener">查看结果 →</a>`);
+        appendInfo(`<span class="rm-ok">完成</span> 成功 ${okCount} 个，失败 ${failCount} 个。<a href="https://store.steampowered.com/wishlist/profiles/${steam64}/" target="_blank" rel="noopener">查看结果</a>`);
     }
 
     // ============================================================
-    // 7. App 页面「一键移除」
+    // 7. App 页面「一键移除」与云存档检测
     // ============================================================
 
     function getAppIdFromUrl() {
@@ -716,7 +766,7 @@
 
     async function singleAppRemove(appid) {
         const steam64 = await ensureSteam64();
-        if (!steam64) { toast('未能获取 steam64ID，请在弹窗顶部手动填写', true); return; }
+        if (!steam64) { toast('未能获取 steam64ID，请在设置中手动填写', true); return; }
         const sid = getSessionId();
         try {
             const res = await gmRequest({
@@ -737,7 +787,7 @@
                 const succ = $('#add_to_wishlist_area_success');
                 if (succ) succ.style.display = 'none';
             }
-        } catch (e) { console.warn(e); }
+        } catch (e) { }
         try {
             const res = await gmRequest({
                 method: 'POST',
@@ -750,17 +800,20 @@
                 $$('.queue_btn_follow > .queue_btn_inactive').forEach((el) => { el.style.display = ''; });
                 $$('.queue_btn_follow > .queue_btn_active').forEach((el) => { el.style.display = 'none'; });
             }
-        } catch (e) { console.warn(e); }
+        } catch (e) { }
     }
 
-    function injectAppPageButton(retry = 10) {
+    async function injectAppPageButton(retry = 10) {
         if (!/store\.steampowered\.com\/app\/\d+/.test(location.href)) return;
         if ($('.queue_btn_remove')) return;
+        
         const target = $('div.queue_control_button.queue_btn_ignore');
         if (!target) {
-            if (retry > 0) setTimeout(() => injectAppPageButton(retry - 1), 500);
+            if (retry > 0) setTimeout(() => injectAppPageButton(retry - 1), 800);
             return;
         }
+        
+        // 一键移除按钮
         const wrapper = document.createElement('div');
         wrapper.className = 'queue_control_button queue_btn_remove';
         wrapper.innerHTML = `
@@ -773,6 +826,57 @@
             if (!appid) return;
             await singleAppRemove(appid);
         });
+
+        const appid = getAppIdFromUrl();
+        if (!appid) return;
+
+        let hasCloud = false;
+        try {
+            // 使用原生 fetch 请求，带上 t 防缓存，完全模拟网页真实请求
+            const res = await fetch(`https://store.steampowered.com/api/appdetails?appids=${appid}&filters=categories&l=schinese&t=${Date.now()}`);
+            const j = await res.json();
+            const data = j[appid];
+            
+            if (data && data.success && data.data && data.data.categories) {
+                hasCloud = data.data.categories.some(c => c.id === 23);
+            }
+        } catch (e) {
+            console.warn('[steam一键移除] 云存档检测请求失败:', e);
+        }
+
+        // 渲染 UI
+        const cloudUrl = `https://store.steampowered.com/account/remotestorageapp/?appid=${appid}&index=0`;
+        
+        // 1. 在“一键移除”旁边注入云存档按钮
+        const cloudWrapper = document.createElement('div');
+        cloudWrapper.className = 'queue_control_button queue_btn_cloud';
+        cloudWrapper.style.marginLeft = '5px';
+        cloudWrapper.innerHTML = `
+            <a class="btnv6_blue_hoverfade btn_medium ${hasCloud ? 'rm-cloud-active' : 'rm-cloud-disabled'}" href="${hasCloud ? cloudUrl : 'javascript:void(0)'}" ${hasCloud ? 'target="_blank"' : ''} data-tooltip-text="${hasCloud ? '查看当前游戏的云端存档文件' : '该游戏不支持云存档'}">
+                <span>☁️ ${hasCloud ? '有云存档' : '无云存档'}</span>
+            </a>`;
+        wrapper.insertAdjacentElement('afterend', cloudWrapper);
+
+        // 2. 在导航栏“一键移除”后追加图标
+        if (hasCloud) {
+            const navBtn = $('#remove_btn');
+            if (navBtn) navBtn.innerHTML = '一键移除 <span style="font-size:12px;color:#66c0f4;">[☁️]</span>';
+        }
+
+        // 3. 更新弹窗内的云存档按钮状态
+        const modalCloudBtn = $('#cloudsave_btn');
+        if (modalCloudBtn) {
+            if (hasCloud) {
+                modalCloudBtn.classList.add('rm-btn-active');
+                modalCloudBtn.textContent = '☁️ 当前游戏有云存档';
+                modalCloudBtn.href = cloudUrl;
+            } else {
+                modalCloudBtn.classList.remove('rm-btn-active');
+                modalCloudBtn.textContent = '☁️ 当前游戏无云存档';
+                modalCloudBtn.style.opacity = '0.6';
+                modalCloudBtn.href = 'javascript:void(0)';
+            }
+        }
     }
 
     // ============================================================
@@ -800,56 +904,83 @@
                 <div class="rm-title">
                     <span class="rm-icon">⚡</span>
                     <span>Steam 一键移除</span>
-                    <span class="rm-version">v${VERSION}</span>
+                    <span class="rm-desc">全宽列表 | 时间/标签筛选 | 极速响应</span>
                 </div>
-                <a id="remove_close" class="rm-close" title="关闭">×</a>
+                <div class="rm-header-actions">
+                    <a id="remove_close" class="rm-close" title="关闭">×</a>
+                </div>
             </div>
-            <div class="rm-body">
-                <div class="rm-section">
-                    <div class="rm-section-title">获取列表</div>
-                    <div class="button_container">
-                        <a id="get_fcl" class="big_button secondary">获取鉴赏家列表</a>
-                        <a id="get_fgl" class="big_button secondary">获取关注游戏列表</a>
-                        <a id="get_wl"  class="big_button secondary">获取愿望单列表</a>
-                    </div>
-                </div>
-                <div class="rm-section">
-                    <div class="rm-section-title">执行操作（先获取列表并勾选）</div>
-                    <div class="button_container">
-                        <a id="unf_c" class="big_button primary next disabled">取关鉴赏家</a>
-                        <a id="unf_g" class="big_button primary next disabled">取关游戏</a>
-                        <a id="rem_g" class="big_button primary next disabled">移除愿望单</a>
-                    </div>
-                </div>
-                <div id="manual_id_bar">
-                    <span class="rm-label">SteamID</span>
-                    <input id="manual_steam_id" type="text" placeholder="17位ID / 自定义名 / 完整链接（可选）">
-                    <a id="manual_id_save"  class="mini_btn">保存</a>
-                    <a id="manual_id_clear" class="mini_btn">清除</a>
-
-                    <span style="margin-left: 10px; border-left: 1px solid #2a475e; padding-left: 10px; display: flex; align-items: center; gap: 6px;">
-                        <span class="rm-label">数据源</span>
-                        <select id="wishlist_source_mode" class="mini_select">
-                            <option value="api">API 获取 (含时间)</option>
-                            <option value="store">商店获取 (纯ID)</option>
-                        </select>
-                    </span>
-                    <span id="manual_id_status"></span>
-                </div>
-                <h2 id="pro"></h2>
-                <div id="output">
-                    <div id="list_wrapper">
-                        <div id="search_bar">
-                            <input id="search_input" type="text" placeholder="🔍 搜索游戏名 / AppID...">
+            
+            <div class="rm-toolbar">
+                <div class="rm-toolbar-group" style="position:relative;">
+                    <a id="toggle_settings" class="rm-btn rm-btn-blue">⚙️ 配置</a>
+                    <!-- 配置弹出面板 -->
+                    <div id="rm_settings_popover" class="rm-popover">
+                        <div class="rm-popover-row">
+                            <span class="rm-label">SteamID</span>
+                            <input id="manual_steam_id" type="text" placeholder="自动获取" class="rm-input" style="flex:1;">
+                            <a id="manual_id_clear" class="rm-btn rm-btn-mini">清空</a>
                         </div>
-                        <div id="setting"></div>
+                        <div class="rm-popover-row">
+                            <span class="rm-label">API Key</span>
+                            <input id="api_key_input" type="text" placeholder="用于加载标签 (可选)" class="rm-input" style="flex:1;">
+                        </div>
                     </div>
-                    <div id="info"></div>
                 </div>
-                <div class="rm-footer">
-                    <label><input id="selectAll" type="checkbox"> 全选 <span style="font-size:11px;color:#666;margin-left:4px;">(仅针对可见项)</span></label>
-                    <label><input id="reverse" type="checkbox"> 反选 <span style="font-size:11px;color:#666;margin-left:4px;">(仅针对可见项)</span></label>
+                <div class="rm-toolbar-sep"></div>
+                <div class="rm-toolbar-group">
+                    <a id="get_fcl" class="rm-btn rm-btn-blue">获取鉴赏家</a>
+                    <a id="get_fgl" class="rm-btn rm-btn-blue">获取关注游戏</a>
+                    <a id="get_wl"  class="rm-btn rm-btn-blue">获取愿望单</a>
                 </div>
+                <div class="rm-toolbar-sep"></div>
+                <div class="rm-toolbar-group">
+                    <a id="unf_c" class="rm-btn rm-btn-red next disabled">取关鉴赏家</a>
+                    <a id="unf_g" class="rm-btn rm-btn-red next disabled">取关游戏</a>
+                    <a id="rem_g" class="rm-btn rm-btn-red next disabled">移除愿望单</a>
+                </div>
+                <div class="rm-toolbar-sep"></div>
+                <div class="rm-toolbar-group">
+                    <a id="cloudsave_btn" class="rm-btn rm-btn-blue" target="_blank">☁️ 通用云存档管理</a>
+                </div>
+            </div>
+
+            <div class="rm-filters">
+                <input id="search_input" type="text" placeholder="🔍 搜索游戏名 / AppID..." class="rm-input" style="flex:1;">
+                <select id="filter_time" class="rm-select">
+                    <option value="all">全部时间</option>
+                    <option value="7">最近 7 天</option>
+                    <option value="30">最近 30 天</option>
+                    <option value="future">至今 (未来/未发售)</option>
+                    <option value="custom">自定义...</option>
+                </select>
+                <select id="filter_tag" class="rm-select">
+                    <option value="all">全部标签</option>
+                </select>
+                
+                <!-- 愿望单源直接展示在主界面 -->
+                <select id="wishlist_source_mode" class="rm-select" title="愿望单数据来源">
+                    <option value="api">API (带时间)</option>
+                    <option value="store">商店 (纯ID)</option>
+                </select>
+                
+                <div id="custom_date_popover">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                        <span style="font-size:11px;color:#8f98a0;">自定义时间</span>
+                        <a href="javascript:void(0)" id="close_date_popover" style="color:#c94a4a;text-decoration:none;font-size:14px;">×</a>
+                    </div>
+                    <input type="date" id="date_start" class="rm-input" style="width:100%; margin-bottom:6px;">
+                    <input type="date" id="date_end" class="rm-input" style="width:100%; margin-bottom:8px;">
+                    <button id="apply_date_btn" class="rm-btn rm-btn-blue" style="width:100%;">确定筛选</button>
+                </div>
+            </div>
+
+            <div id="setting"></div>
+
+            <div class="rm-footer">
+                <label><input id="selectAll" type="checkbox"> 全选</label>
+                <label><input id="reverse" type="checkbox"> 反选</label>
+                <div id="status_bar" class="rm-status-bar"></div>
             </div>
         `;
         document.body.appendChild(div);
@@ -887,7 +1018,7 @@
         if (!isLoggedInQuick() && !getManualSteam64()) {
             verifyLoggedIn().then((ok) => {
                 if (!ok && !getManualSteam64()) {
-                    toast('检测到可能未登录，操作若失败请在弹窗内手动填写 SteamID', true);
+                    toast('检测到可能未登录，请在设置⚙️中手动填写 SteamID', true);
                 }
             });
         }
@@ -908,48 +1039,81 @@
 
     function bindModalEvents() {
         ui.settingEl = $('#setting');
-        ui.infoEl = $('#info');
-        ui.proEl = $('#pro');
+        ui.statusEl = $('#status_bar');
 
         $('#remove_close')?.addEventListener('click', hideModal);
+        
+        // 云存档按钮默认逻辑（如果是非 App 页）
+        const cloudsaveBtn = $('#cloudsave_btn');
+        if (cloudsaveBtn && !/store\.steampowered\.com\/app\/\d+/.test(location.href)) {
+            cloudsaveBtn.href = 'https://store.steampowered.com/account/remotestorage';
+        }
 
-        $('#get_fcl')?.addEventListener('click', () => getCurators());
-        $('#get_fgl')?.addEventListener('click', () => getFollowGames());
-        $('#get_wl')?.addEventListener('click', () => getWishlist());
+        // 配置项弹窗开关
+        $('#toggle_settings')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            $('#rm_settings_popover').classList.toggle('active');
+        });
+        document.addEventListener('click', (e) => {
+            const popover = $('#rm_settings_popover');
+            const btn = $('#toggle_settings');
+            if (popover && popover.classList.contains('active') && !popover.contains(e.target) && e.target !== btn) {
+                popover.classList.remove('active');
+            }
+        });
+
+        $('#get_fcl')?.addEventListener('click', getCurators);
+        $('#get_fgl')?.addEventListener('click', getFollowGames);
+        $('#get_wl')?.addEventListener('click', getWishlist);
 
         $('#unf_c')?.addEventListener('click', async () => {
             const btn = $('#unf_c');
             if (btn.classList.contains('disabled')) return;
             const list = collectChecked();
-            if (!list.length) { toast('你还没有选中要取关的鉴赏家！', true); return; }
+            if (!list.length) { toast('未选中鉴赏家！', true); return; }
             btn.classList.add('disabled');
-            try { await unfollowCurators(list); }
-            finally { btn.classList.remove('disabled'); }
+            try { await unfollowCurators(list); } finally { btn.classList.remove('disabled'); }
         });
 
         $('#unf_g')?.addEventListener('click', async () => {
             const btn = $('#unf_g');
             if (btn.classList.contains('disabled')) return;
             const list = collectChecked();
-            if (!list.length) { toast('你还没有选中要取关的游戏！', true); return; }
+            if (!list.length) { toast('未选中游戏！', true); return; }
             btn.classList.add('disabled');
-            try { await unfollowGames(list); }
-            finally { btn.classList.remove('disabled'); }
+            try { await unfollowGames(list); } finally { btn.classList.remove('disabled'); }
         });
 
         $('#rem_g')?.addEventListener('click', async () => {
             const btn = $('#rem_g');
             if (btn.classList.contains('disabled')) return;
-            const list = collectChecked().map((x) => x.id);
-            if (!list.length) { toast('你还没有选中要移除愿望单的游戏！', true); return; }
+            const list = collectChecked().map(x => x.id);
+            if (!list.length) { toast('未选中游戏！', true); return; }
             btn.classList.add('disabled');
-            try { await removeWishlistBatch(list); }
-            finally { btn.classList.remove('disabled'); }
+            try { await removeWishlistBatch(list); } finally { btn.classList.remove('disabled'); }
         });
 
-        $('#search_input')?.addEventListener('input', function() {
-            filterList(this.value);
+        $('#search_input')?.addEventListener('input', applyFilters);
+        
+        $('#filter_time')?.addEventListener('change', function() {
+            const popover = $('#custom_date_popover');
+            if (this.value === 'custom') popover.classList.add('active');
+            else popover.classList.remove('active');
+            applyFilters();
         });
+
+        $('#close_date_popover')?.addEventListener('click', () => {
+            $('#custom_date_popover').classList.remove('active');
+            $('#filter_time').value = 'all';
+            applyFilters();
+        });
+        
+        $('#apply_date_btn')?.addEventListener('click', () => {
+            $('#custom_date_popover').classList.remove('active');
+            applyFilters();
+        });
+
+        $('#filter_tag')?.addEventListener('change', applyFilters);
 
         $('#selectAll')?.addEventListener('change', function () {
             const checked = this.checked;
@@ -968,52 +1132,54 @@
                     if (cb) cb.checked = !cb.checked;
                 }
             });
-            const sa = $('#selectAll');
-            if (sa) sa.checked = false;
+            const sa = $('#selectAll'); if (sa) sa.checked = false;
             this.checked = false;
         });
 
+        // 配置项修改
         const manualInput = $('#manual_steam_id');
-        const manualStatus = $('#manual_id_status');
+        const apiKeyInput = $('#api_key_input');
+        
         if (manualInput) {
             const saved = GM_getValue(MANUAL_ID_KEY, '') || '';
             if (saved) manualInput.value = saved;
-            manualInput.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') { e.preventDefault(); $('#manual_id_save')?.click(); }
+            manualInput.addEventListener('change', async () => {
+                const val = manualInput.value.trim();
+                if (!val) {
+                    GM_setValue(MANUAL_ID_KEY, '');
+                    identity.steam64 = '';
+                    steam64Promise = null;
+                    return;
+                }
+                const id = await resolveVanityOrId(val);
+                if (id) {
+                    GM_setValue(MANUAL_ID_KEY, id);
+                    identity.steam64 = id;
+                    steam64Promise = null;
+                    manualInput.value = id;
+                } else {
+                    toast('SteamID 解析失败', true);
+                }
             });
         }
-
-        $('#manual_id_save')?.addEventListener('click', async () => {
-            if (!manualInput) return;
-            const raw = (manualInput.value || '').trim();
-            if (!raw) {
-                GM_setValue(MANUAL_ID_KEY, '');
-                identity.steam64 = '';
-                steam64Promise = null;
-                manualInput.value = '';
-                if (manualStatus) manualStatus.innerHTML = '<span class="rm-warn">已清空</span>';
-                return;
-            }
-            if (manualStatus) manualStatus.innerHTML = '<span class="rm-pending">解析中...</span>';
-            const id = await resolveVanityOrId(raw);
-            if (!id) {
-                if (manualStatus) manualStatus.innerHTML = '<span class="rm-err">解析失败，请填写 17 位 Steam64 ID</span>';
-                return;
-            }
-            GM_setValue(MANUAL_ID_KEY, id);
-            identity.steam64 = id;
-            steam64Promise = null;
-            manualInput.value = id;
-            if (manualStatus) manualStatus.innerHTML = '<span class="rm-ok">已保存</span>';
-            toast('SteamID 已保存: ' + id, false);
-        });
+        
+        if (apiKeyInput) {
+            const saved = GM_getValue(API_KEY, '') || '';
+            if (saved) apiKeyInput.value = saved;
+            apiKeyInput.addEventListener('change', () => {
+                const val = apiKeyInput.value.trim();
+                GM_setValue(API_KEY, val);
+                tagDictionary = null;
+                GM_setValue('steam_tag_dict', null);
+                toast(val ? 'API Key 已保存，将用于加载标签' : 'API Key 已清空', false);
+            });
+        }
 
         $('#manual_id_clear')?.addEventListener('click', () => {
             GM_setValue(MANUAL_ID_KEY, '');
             identity.steam64 = '';
             steam64Promise = null;
             if (manualInput) manualInput.value = '';
-            if (manualStatus) manualStatus.innerHTML = '<span class="rm-warn">已清空</span>';
         });
     }
 
@@ -1024,497 +1190,178 @@
     function injectStyles() {
         GM_addStyle(`
             #remove_btn {
-                position: relative;
-                color: #66c0f4 !important;
-                font-weight: 500;
-                cursor: pointer;
+                position: relative; color: #66c0f4 !important; font-weight: 500; cursor: pointer;
             }
             #remove_btn::after {
-                content: '';
-                position: absolute;
-                left: 7px;
-                right: 7px;
-                bottom: 0;
-                height: 2px;
-                background: linear-gradient(90deg, #66c0f4, #4a90d9);
-                border-radius: 1px 1px 0 0;
-                opacity: .55;
-                transition: opacity .15s ease;
-                pointer-events: none;
+                content: ''; position: absolute; left: 7px; right: 7px; bottom: 0; height: 2px;
+                background: linear-gradient(90deg, #66c0f4, #4a90d9); border-radius: 1px 1px 0 0;
+                opacity: .55; transition: opacity .15s ease; pointer-events: none;
             }
             #remove_btn:hover { color: #ffffff !important; }
             #remove_btn:hover::after { opacity: 1; }
 
             .rm-quick-btn {
                 background: linear-gradient(135deg, #4a90d9 0%, #66c0f4 100%) !important;
-                color: #fff !important;
-                border-radius: 3px;
+                color: #fff !important; border-radius: 3px;
                 box-shadow: 0 2px 6px rgba(102,192,244,.35), inset 0 1px 0 rgba(255,255,255,.3);
                 transition: all .2s;
             }
             .rm-quick-btn:hover {
                 background: linear-gradient(135deg, #5ba0e9 0%, #7fd0ff 100%) !important;
                 box-shadow: 0 3px 10px rgba(102,192,244,.55), inset 0 1px 0 rgba(255,255,255,.4);
-                transform: translateY(-1px);
             }
+
+            /* 云存档按钮在主页面的状态 */
+            .rm-cloud-active { background: linear-gradient(180deg, #5ba0e9 0%, #4a90d9 100%) !important; color: #fff !important; border-color: #66c0f4 !important; }
+            .rm-cloud-active:hover { background: linear-gradient(180deg, #7fd0ff 0%, #5ba0e9 100%) !important; }
+            .rm-cloud-disabled { background: #2a475e !important; color: #666 !important; border-color: #1b2838 !important; cursor: not-allowed; }
 
             #remove {
                 background: linear-gradient(180deg, #1b2838 0%, #16202d 100%);
-                position: fixed;
-                top: 50%; left: 50%;
-                transform: translate(-50%, -50%) scale(.96);
-                border-radius: 10px;
-                width: 840px;
-                height: 600px;
-                max-width: 95vw;
-                max-height: 90vh;
-                z-index: 99999999999;
-                opacity: 0;
-                pointer-events: none;
+                position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%) scale(.96);
+                border-radius: 10px; width: 1200px; height: 88vh; max-width: 95vw; max-height: 95vh;
+                z-index: 99999999999; opacity: 0; pointer-events: none;
                 transition: opacity .22s ease, transform .22s cubic-bezier(.34, 1.3, .64, 1);
-                box-shadow: 0 20px 60px rgba(0,0,0,.85), 0 0 0 1px rgba(102,192,244,.25),
-                            inset 0 1px 0 rgba(255,255,255,.05);
-                display: flex;
-                flex-direction: column;
-                overflow: hidden;
-                color: #c6d4df;
-                font-family: "Motiva Sans", Arial, sans-serif;
-                font-size: 13px;
+                box-shadow: 0 20px 60px rgba(0,0,0,.85), 0 0 0 1px rgba(102,192,244,.25), inset 0 1px 0 rgba(255,255,255,.05);
+                display: flex; flex-direction: column; overflow: hidden;
+                color: #c6d4df; font-family: "Motiva Sans", Arial, sans-serif; font-size: 13px;
             }
-            #remove.visible {
-                opacity: 1;
-                pointer-events: auto;
-                transform: translate(-50%, -50%) scale(1);
-            }
+            #remove.visible { opacity: 1; pointer-events: auto; transform: translate(-50%, -50%) scale(1); }
 
             .rm-header {
-                display: flex;
-                align-items: center;
-                justify-content: space-between;
-                padding: 12px 20px;
-                background: linear-gradient(90deg, #2a475e 0%, #1e3a4c 100%);
-                border-bottom: 1px solid rgba(102,192,244,.2);
-                flex-shrink: 0;
+                display: flex; align-items: center; justify-content: space-between;
+                padding: 10px 16px; background: linear-gradient(90deg, #2a475e 0%, #1e3a4c 100%);
+                border-bottom: 1px solid rgba(102,192,244,.2); flex-shrink: 0;
             }
             .rm-title {
-                font-size: 17px;
-                font-weight: 600;
-                color: #fff;
-                display: flex;
-                align-items: center;
-                gap: 8px;
-                text-shadow: 0 1px 3px rgba(0,0,0,.5);
+                font-size: 16px; font-weight: 600; color: #fff;
+                display: flex; align-items: center; gap: 8px; text-shadow: 0 1px 3px rgba(0,0,0,.5);
             }
-            .rm-icon {
-                font-size: 22px;
-                filter: drop-shadow(0 0 6px rgba(102,192,244,.6));
+            .rm-icon { font-size: 20px; filter: drop-shadow(0 0 6px rgba(102,192,244,.6)); }
+            .rm-desc {
+                font-size: 11px; color: #66c0f4; background: rgba(102,192,244,.15);
+                padding: 2px 8px; border-radius: 10px; margin-left: 6px; font-weight: 500; border: 1px solid rgba(102,192,244,.25);
             }
-            .rm-version {
-                font-size: 11px;
-                color: #66c0f4;
-                background: rgba(102,192,244,.15);
-                padding: 2px 8px;
-                border-radius: 10px;
-                margin-left: 6px;
-                font-weight: 500;
-                border: 1px solid rgba(102,192,244,.25);
-            }
+            .rm-header-actions { display: flex; align-items: center; gap: 10px; }
             .rm-close {
-                font-size: 26px;
-                color: #8f98a0;
-                text-decoration: none;
-                line-height: 1;
-                width: 32px; height: 32px;
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                border-radius: 50%;
-                transition: all .2s;
-                cursor: pointer;
-                user-select: none;
+                font-size: 24px; color: #8f98a0; text-decoration: none; line-height: 1;
+                width: 28px; height: 28px; display: flex; align-items: center; justify-content: center;
+                border-radius: 50%; transition: all .2s; cursor: pointer; user-select: none;
             }
-            .rm-close:hover {
-                background: #c94a4a;
-                color: #fff;
-                transform: rotate(90deg);
-                box-shadow: 0 0 12px rgba(201,74,74,.5);
+            .rm-close:hover { background: #c94a4a; color: #fff; transform: rotate(90deg); box-shadow: 0 0 12px rgba(201,74,74,.5); }
+
+            /* 工具栏 */
+            .rm-toolbar {
+                display: flex; align-items: center; padding: 12px 16px; gap: 10px;
+                flex-shrink: 0; background: rgba(0,0,0,0.05); flex-wrap: wrap;
+            }
+            .rm-toolbar-group { display: flex; gap: 8px; }
+            .rm-toolbar-sep { width: 1px; height: 24px; background: #2a475e; margin: 0 6px; }
+
+            /* 筛选栏 */
+            .rm-filters {
+                display: flex; align-items: center; padding: 0 16px 10px 16px;
+                gap: 8px; flex-shrink: 0; position: relative;
             }
 
-            .rm-body {
-                flex: 1;
-                padding: 16px 22px 12px;
-                overflow: hidden;
-                display: flex;
-                flex-direction: column;
-                gap: 12px;
-                min-height: 0;
+            /* 按钮 */
+            .rm-btn {
+                display: inline-flex; align-items: center; justify-content: center;
+                height: 30px; padding: 0 16px; border-radius: 4px; font-size: 13px; font-weight: 600;
+                cursor: pointer; text-decoration: none; transition: all .2s; user-select: none; box-sizing: border-box;
             }
+            .rm-btn-blue { background: linear-gradient(180deg, #2a475e 0%, #1e3a4c 100%); color: #8fbcdf; border: 1px solid #3a6a8a; }
+            .rm-btn-blue:hover { background: linear-gradient(180deg, #3a6a8a 0%, #2a475e 100%); color: #fff; border-color: #66c0f4; }
+            
+            .rm-btn.rm-btn-active { background: linear-gradient(180deg, #5ba0e9 0%, #4a90d9 100%); color: #fff; border-color: #66c0f4; }
+            .rm-btn.rm-btn-active:hover { background: linear-gradient(180deg, #7fd0ff 0%, #5ba0e9 100%); }
 
-            .rm-section {
-                display: flex;
-                flex-direction: column;
-                gap: 6px;
-                flex-shrink: 0;
-            }
-            .rm-section-title {
-                font-size: 11px;
-                color: #8f98a0;
-                text-transform: uppercase;
-                letter-spacing: 1.2px;
-                padding-left: 8px;
-                display: flex;
-                align-items: center;
-                gap: 6px;
-                font-weight: 600;
-            }
-            .rm-section-title::before {
-                content: '';
-                width: 3px;
-                height: 12px;
-                background: linear-gradient(180deg, #66c0f4, #4a90d9);
-                border-radius: 2px;
-                box-shadow: 0 0 6px rgba(102,192,244,.6);
-            }
+            .rm-btn-red { background: linear-gradient(180deg, #d9534f 0%, #b03a36 100%); color: #fff; border: 1px solid #e05550; }
+            .rm-btn-red:hover { background: linear-gradient(180deg, #e6635e 0%, #c04540 100%); box-shadow: 0 0 10px rgba(217,83,79,.5); }
+            .rm-btn.disabled { background: linear-gradient(180deg, #2a2a2a 0%, #1e1e1e 100%) !important; color: #555 !important; border-color: #3a3a3a !important; cursor: not-allowed !important; pointer-events: none; box-shadow: none !important; }
+            .rm-btn-mini { height: 26px; padding: 0 8px; font-size: 11px; background: #2a475e; color: #66c0f4; border: 1px solid #3a6a8a; }
+            .rm-btn-mini:hover { background: #3a6a8a; color: #fff; }
 
-            .button_container { display: flex; gap: 8px; }
+            /* 输入框与下拉 */
+            .rm-input {
+                height: 30px; background: #0e1419; border: 1px solid #2a475e; color: #c6d4df;
+                border-radius: 3px; padding: 0 10px; font-size: 12px; outline: none; transition: all .2s; box-sizing: border-box;
+            }
+            .rm-input:focus { border-color: #66c0f4; box-shadow: 0 0 0 2px rgba(102,192,244,.2); }
+            .rm-select {
+                height: 30px; background: #0e1419; border: 1px solid #2a475e; color: #66c0f4;
+                border-radius: 3px; padding: 0 6px; font-size: 12px; outline: none; cursor: pointer; transition: all .2s; box-sizing: border-box;
+            }
+            .rm-select:focus { border-color: #66c0f4; }
+            .rm-label { font-size: 11px; color: #8f98a0; text-transform: uppercase; font-weight: 600; white-space: nowrap; }
 
-            .big_button {
-                cursor: pointer;
-                flex: 1;
-                min-width: 0;
-                height: 36px;
-                line-height: 34px;
-                font-family: inherit;
-                font-weight: 600;
-                font-size: 13px;
-                text-align: center;
-                text-decoration: none;
-                border-radius: 4px;
-                transition: all .2s ease;
-                display: inline-flex;
-                align-items: center;
-                justify-content: center;
-                padding: 0 12px;
-                letter-spacing: .3px;
-                position: relative;
-                overflow: hidden;
-                user-select: none;
-                white-space: nowrap;
-                box-sizing: border-box;
+            /* 配置弹窗 */
+            .rm-popover {
+                position: absolute; top: 36px; left: 0; width: 320px;
+                background: #1b2838; border: 1px solid #66c0f4; border-radius: 4px; padding: 12px;
+                z-index: 100; box-shadow: 0 8px 24px rgba(0,0,0,0.8); display: none; flex-direction: column; gap: 10px;
             }
+            .rm-popover.active { display: flex; }
+            .rm-popover-row { display: flex; align-items: center; gap: 8px; }
 
-            .big_button.secondary {
-                background: linear-gradient(180deg, #2a475e 0%, #1e3a4c 100%);
-                color: #8fbcdf;
-                border: 1px solid #3a6a8a;
-                box-shadow: inset 0 1px 0 rgba(255,255,255,.08), 0 1px 3px rgba(0,0,0,.3);
+            /* 悬浮的自定义日期面板 */
+            #custom_date_popover {
+                position: absolute; top: 36px; right: 16px; width: 220px;
+                background: #1b2838; border: 1px solid #66c0f4; border-radius: 4px; padding: 10px;
+                z-index: 100; box-shadow: 0 8px 24px rgba(0,0,0,0.8); display: none; flex-direction: column;
             }
-            .big_button.secondary::before { content: '↓ '; opacity: .7; }
-            .big_button.secondary:hover {
-                background: linear-gradient(180deg, #3a6a8a 0%, #2a475e 100%);
-                color: #fff;
-                border-color: #66c0f4;
-                box-shadow: inset 0 1px 0 rgba(255,255,255,.15), 0 3px 10px rgba(102,192,244,.3);
-                transform: translateY(-1px);
-            }
-            .big_button.secondary:active { transform: translateY(0); }
+            #custom_date_popover.active { display: flex; }
 
-            .big_button.primary {
-                background: linear-gradient(180deg, #d9534f 0%, #b03a36 100%);
-                color: #fff;
-                border: 1px solid #e05550;
-                box-shadow: inset 0 1px 0 rgba(255,255,255,.2), 0 1px 3px rgba(0,0,0,.4);
-                text-shadow: 0 1px 2px rgba(0,0,0,.3);
-            }
-            .big_button.primary::before { content: '✕ '; opacity: .85; }
-            .big_button.primary:hover {
-                background: linear-gradient(180deg, #e6635e 0%, #c04540 100%);
-                box-shadow: inset 0 1px 0 rgba(255,255,255,.3), 0 3px 12px rgba(217,83,79,.55);
-                transform: translateY(-1px);
-            }
-            .big_button.primary:active { transform: translateY(0); }
-
-            .big_button.disabled {
-                background: linear-gradient(180deg, #2a2a2a 0%, #1e1e1e 100%) !important;
-                color: #555 !important;
-                border-color: #3a3a3a !important;
-                box-shadow: inset 0 1px 0 rgba(255,255,255,.03) !important;
-                cursor: not-allowed !important;
-                pointer-events: none;
-                text-shadow: none !important;
-                transform: none !important;
-            }
-            .big_button.disabled::before { opacity: .3; }
-
-            #manual_id_bar {
-                display: flex;
-                align-items: center;
-                gap: 8px;
-                padding: 8px 12px;
-                background: rgba(102,192,244,.04);
-                border: 1px solid rgba(102,192,244,.15);
-                border-radius: 4px;
-                font-size: 12px;
-                color: #8f98a0;
-                flex-wrap: wrap;
-                flex-shrink: 0;
-            }
-            #manual_id_bar .rm-label {
-                color: #66c0f4;
-                font-weight: 600;
-                font-size: 11px;
-                letter-spacing: .5px;
-                text-transform: uppercase;
-                flex-shrink: 0;
-            }
-            #manual_steam_id {
-                flex: 1;
-                min-width: 120px;
-                height: 26px;
-                padding: 0 10px;
-                background: #0e1419;
-                border: 1px solid #2a475e;
-                color: #c6d4df;
-                border-radius: 3px;
-                font-size: 12px;
-                outline: none;
-                transition: all .2s;
-                font-family: Consolas, Monaco, monospace;
-                box-sizing: border-box;
-            }
-            #manual_steam_id:focus {
-                border-color: #66c0f4;
-                box-shadow: 0 0 0 2px rgba(102,192,244,.2);
-                background: #131e28;
-            }
-            #manual_steam_id::placeholder { color: #4a5c6a; }
-
-            .mini_btn {
-                display: inline-block;
-                padding: 0 12px;
-                height: 26px;
-                line-height: 24px;
-                font-size: 12px;
-                color: #66c0f4;
-                border: 1px solid #3a6a8a;
-                border-radius: 3px;
-                background: #2a475e;
-                text-decoration: none;
-                cursor: pointer;
-                transition: all .2s;
-                white-space: nowrap;
-                font-weight: 500;
-                flex-shrink: 0;
-                box-sizing: border-box;
-            }
-            .mini_btn:hover {
-                background: #3a6a8a;
-                color: #fff;
-                border-color: #66c0f4;
-                box-shadow: 0 0 8px rgba(102,192,244,.3);
-            }
-
-            .mini_select {
-                height: 26px;
-                background: #0e1419;
-                border: 1px solid #2a475e;
-                color: #66c0f4;
-                border-radius: 3px;
-                padding: 0 4px;
-                font-size: 12px;
-                outline: none;
-                cursor: pointer;
-                transition: all .2s;
-            }
-            .mini_select:focus {
-                border-color: #66c0f4;
-                box-shadow: 0 0 0 2px rgba(102,192,244,.2);
-            }
-
-            #pro {
-                min-height: 20px;
-                font-size: 13px;
-                color: #8fbcdf;
-                padding: 0 4px;
-                font-weight: 500;
-                margin: 0;
-                flex-shrink: 0;
-            }
-            .rm-prog { color: #66c0f4; font-weight: 700; }
-
-            #output {
-                flex: 1;
-                background: #0e1419;
-                border: 1px solid rgba(102,192,244,.1);
-                border-radius: 4px;
-                display: flex;
-                overflow: hidden;
-                min-height: 0;
-                box-shadow: inset 0 2px 8px rgba(0,0,0,.3);
-            }
-            #list_wrapper {
-                width: 50%;
-                display: flex;
-                flex-direction: column;
-                border-right: 1px dashed rgba(102,192,244,.15);
-                overflow: hidden;
-            }
-            #search_bar {
-                padding: 6px 8px;
-                border-bottom: 1px solid rgba(102,192,244,.1);
-                flex-shrink: 0;
-                background: rgba(0,0,0,0.15);
-            }
-            #search_input {
-                width: 100%;
-                box-sizing: border-box;
-                height: 26px;
-                background: #0e1419;
-                border: 1px solid #2a475e;
-                color: #c6d4df;
-                border-radius: 3px;
-                padding: 0 8px;
-                outline: none;
-                font-size: 12px;
-                transition: all .2s;
-            }
-            #search_input:focus {
-                border-color: #66c0f4;
-                box-shadow: 0 0 0 2px rgba(102,192,244,.2);
-            }
-            #search_input::placeholder { color: #4a5c6a; }
+            /* 列表区域 */
             #setting {
-                flex: 1;
-                padding: 8px;
-                overflow-y: auto;
-                box-sizing: border-box;
+                flex: 1; background: #0e1419; border: 1px solid rgba(102,192,244,.1);
+                border-radius: 4px; margin: 0 16px; padding: 8px; overflow-y: auto;
+                box-sizing: border-box; box-shadow: inset 0 2px 8px rgba(0,0,0,.3);
             }
-            #info {
-                width: 50%;
-                padding: 8px;
-                overflow-y: auto;
-                box-sizing: border-box;
-            }
-            #setting::-webkit-scrollbar,
-            #info::-webkit-scrollbar { width: 8px; }
-            #setting::-webkit-scrollbar-track,
-            #info::-webkit-scrollbar-track {
-                background: rgba(0,0,0,.3);
-                border-radius: 4px;
-            }
-            #setting::-webkit-scrollbar-thumb,
-            #info::-webkit-scrollbar-thumb {
-                background: #2a475e;
-                border-radius: 4px;
-            }
-            #setting::-webkit-scrollbar-thumb:hover,
-            #info::-webkit-scrollbar-thumb:hover {
-                background: #3a6a8a;
-            }
+            #setting::-webkit-scrollbar { width: 8px; }
+            #setting::-webkit-scrollbar-track { background: rgba(0,0,0,.3); border-radius: 4px; }
+            #setting::-webkit-scrollbar-thumb { background: #2a475e; border-radius: 4px; }
+            #setting::-webkit-scrollbar-thumb:hover { background: #3a6a8a; }
 
             #setting .checkbox {
-                padding: 4px 8px;
-                border-radius: 3px;
-                transition: background .15s;
-                margin: 1px 0;
-                display: flex;
-                align-items: center;
-                font-size: 13px;
+                padding: 4px 8px; border-radius: 3px; transition: background .15s; margin: 1px 0;
+                display: flex; align-items: center; font-size: 13px;
             }
             #setting .checkbox:hover { background: rgba(102,192,244,.08); }
-            #setting .checkbox label {
-                cursor: pointer;
-                display: flex;
-                align-items: center;
-                gap: 6px;
-                width: 100%;
-                min-width: 0;
-            }
-            #setting .checkbox input[type="checkbox"] {
-                accent-color: #66c0f4;
-                cursor: pointer;
-                flex-shrink: 0;
-                width: 14px;
-                height: 14px;
-            }
-            #setting .checkbox a {
-                color: #8fbcdf;
-                text-decoration: none;
-                transition: color .15s;
-                overflow: hidden;
-                text-overflow: ellipsis;
-                white-space: nowrap;
-            }
-            #setting .checkbox a:hover {
-                color: #66c0f4;
-                text-decoration: underline;
-            }
+            #setting .checkbox label { cursor: pointer; display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; }
+            #setting .checkbox input[type="checkbox"] { accent-color: #66c0f4; cursor: pointer; flex-shrink: 0; width: 14px; height: 14px; }
+            #setting .checkbox a { color: #8fbcdf; text-decoration: none; transition: color .15s; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+            #setting .checkbox a:hover { color: #66c0f4; text-decoration: underline; }
 
-            #info p {
-                padding: 4px 8px;
-                margin: 2px 0;
-                border-radius: 3px;
-                font-size: 12px;
-                line-height: 1.5;
-                border-left: 2px solid transparent;
-                transition: background .15s;
-                color: #b0c2d0;
+            /* 底部状态栏 */
+            .rm-footer {
+                display: flex; align-items: center; gap: 16px; padding: 10px 16px;
+                border-top: 1px solid rgba(102,192,244,.1); margin-top: 10px;
+                font-size: 12px; color: #8f98a0; flex-shrink: 0;
             }
-            #info p:hover { background: rgba(102,192,244,.05); border-left-color: rgba(102,192,244,.4); }
-            #info a { color: #66c0f4; text-decoration: none; }
-            #info a:hover { text-decoration: underline; }
+            .rm-footer label { cursor: pointer; display: inline-flex; align-items: center; gap: 6px; user-select: none; transition: color .15s; font-size: 13px; }
+            .rm-footer label:hover { color: #66c0f4; }
+            .rm-footer input[type="checkbox"] { accent-color: #66c0f4; cursor: pointer; }
+            .rm-status-bar {
+                flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+                text-align: right; color: #b0c2d0; font-family: Consolas, Monaco, monospace;
+            }
+            .rm-status-bar a { color: #66c0f4; text-decoration: none; }
 
             .rm-ok { color: #5fd75f; font-weight: 600; }
             .rm-err { color: #ff6b6b; font-weight: 600; }
             .rm-warn { color: #ffa94d; font-weight: 600; }
-            .rm-pending { color: #8f98a0; }
-
-            .rm-footer {
-                display: flex;
-                align-items: center;
-                gap: 20px;
-                padding: 8px 4px 0;
-                border-top: 1px solid rgba(102,192,244,.1);
-                margin-top: 8px;
-                font-size: 13px;
-                color: #8f98a0;
-                flex-shrink: 0;
-            }
-            .rm-footer label {
-                cursor: pointer;
-                display: inline-flex;
-                align-items: center;
-                gap: 6px;
-                user-select: none;
-                transition: color .15s;
-            }
-            .rm-footer label:hover { color: #66c0f4; }
-            .rm-footer input[type="checkbox"] {
-                accent-color: #66c0f4;
-                cursor: pointer;
-            }
+            .rm-prog { color: #66c0f4; font-weight: 700; }
 
             #remove_btn_floating {
-                position: fixed;
-                right: 24px;
-                bottom: 24px;
-                z-index: 99999;
-                background: linear-gradient(135deg, #4a90d9 0%, #66c0f4 100%);
-                color: #fff !important;
-                padding: 10px 18px;
-                border-radius: 24px;
-                cursor: pointer;
-                font-weight: 700;
-                text-decoration: none !important;
-                font-size: 13px;
+                position: fixed; right: 24px; bottom: 24px; z-index: 99999;
+                background: linear-gradient(135deg, #4a90d9 0%, #66c0f4 100%); color: #fff !important;
+                padding: 10px 18px; border-radius: 24px; cursor: pointer; font-weight: 700;
+                text-decoration: none !important; font-size: 13px;
                 box-shadow: 0 4px 16px rgba(102,192,244,.5), inset 0 1px 0 rgba(255,255,255,.35);
-                transition: all .2s;
-                letter-spacing: .5px;
+                transition: all .2s; letter-spacing: .5px;
             }
-            #remove_btn_floating:hover {
-                transform: translateY(-2px);
-                box-shadow: 0 6px 20px rgba(102,192,244,.7), inset 0 1px 0 rgba(255,255,255,.5);
-            }
+            #remove_btn_floating:hover { transform: translateY(-2px); box-shadow: 0 6px 20px rgba(102,192,244,.7), inset 0 1px 0 rgba(255,255,255,.5); }
         `);
     }
 
